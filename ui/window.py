@@ -8,7 +8,7 @@ if __package__ in (None, ""):
     __package__ = "ui"
 
 from PySide6.QtCore import QPoint, QSettings, Qt, QTimer
-from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtGui import QGuiApplication, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QInputDialog, QMainWindow, QMenu, QMessageBox,
     QStackedWidget, QVBoxLayout, QWidget,
@@ -25,6 +25,7 @@ from .transport import TransportBar
 from .bottom_panel import BottomPanel
 from .clip_editor import ClipEditor
 from .mixer import MixerWindow
+from .synth_window import SynthEditor
 
 # ---- UI size ---------------------------------------------------------------
 # Windows display scaling (125%, 150%...) makes the whole app look zoomed.
@@ -61,6 +62,20 @@ def _apply_ui_scale():
 _apply_ui_scale()
 
 
+def _asset_path(rel):
+    """Resolve an asset both from source and from a frozen PyInstaller exe."""
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(sys.executable)
+        bundle_dir = getattr(sys, "_MEIPASS", exe_dir)
+        for base in (bundle_dir, exe_dir):
+            candidate = os.path.join(base, rel)
+            if os.path.isfile(candidate):
+                return candidate
+        return os.path.join(bundle_dir, rel)
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(project_root, rel)
+
+
 class RootWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -76,6 +91,13 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("S-Studio")
+        icon_file = _asset_path(os.path.join("assets", "app.png"))
+        if os.path.isfile(icon_file):
+            icon = QIcon(icon_file)
+            self.setWindowIcon(icon)
+            app = QApplication.instance()
+            if app is not None:
+                app.setWindowIcon(icon)         # dialogs / message boxes inherit it too
         # never open bigger than the screen (matters on small / high-scaling displays)
         avail = QGuiApplication.primaryScreen().availableGeometry()
         self.resize(min(1180, avail.width() - 40), min(780, avail.height() - 60))
@@ -84,6 +106,7 @@ class MainWindow(QMainWindow):
         self.last_dir = ""
 
         self.settings = QSettings("S-Studio", "Browser")
+        self.project_path = None            # the .ssp file this project was last saved to / loaded from
         self.samples_dir = self._initial_samples_dir()
 
         self.root = RootWidget()
@@ -135,7 +158,12 @@ class MainWindow(QMainWindow):
         self.mixer.trackSelected.connect(self.select_track)
         self.mixer.playToggled.connect(self.toggle_play)
         self.mixer.fxVisibleChanged.connect(self.transport.fx_btn.setChecked)
+        self.mixer.synthRequested.connect(self.open_synth)
+        self._synth_editors = {}                      # id(track) -> (track, SynthEditor)
 
+        self.rack.set_knobs_visible(self.settings.value("rackKnobs", True, bool))
+        self.rack.knobsVisibleChanged.connect(
+            lambda on: self.settings.setValue("rackKnobs", on))
         self._connect_signals()
         self.on_view_changed("rack")
         self.sync_from_engine()
@@ -154,6 +182,10 @@ class MainWindow(QMainWindow):
         self._resync_timer.setSingleShot(True)
         self._resync_timer.setInterval(300)
         self._resync_timer.timeout.connect(self._resync_clips)
+        self._warm_timer = QTimer(self)               # re-render synth notes after a BPM change
+        self._warm_timer.setSingleShot(True)
+        self._warm_timer.setInterval(300)
+        self._warm_timer.timeout.connect(self.engine.warm_synths)
 
         self.engine.start()
 
@@ -174,6 +206,7 @@ class MainWindow(QMainWindow):
         r.samplesDropped.connect(self.on_samples_dropped)
         r.patternChanged.connect(self._on_pattern_changed)
         r.trackChanged.connect(self._on_track_changed)
+        r.removeTrackRequested.connect(self.on_remove_track)
         r.play_from_start_btn.clicked.connect(self.play_from_start)
         r.menu_btn.clicked.connect(self.show_pattern_menu)
 
@@ -217,9 +250,18 @@ class MainWindow(QMainWindow):
         saved = self.settings.value("samplesDir", "", str)
         if saved and os.path.isdir(saved):
             return saved
-        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        default = os.path.join(project_root, "samples")
-        return default if os.path.isdir(default) else ""
+        if getattr(sys, "frozen", False):
+            exe_dir = os.path.dirname(sys.executable)
+            bundle_dir = getattr(sys, "_MEIPASS", exe_dir)
+            candidates = [os.path.join(exe_dir, "samples"),
+                          os.path.join(bundle_dir, "samples")]
+        else:
+            project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            candidates = [os.path.join(project_root, "samples")]
+        for c in candidates:
+            if os.path.isdir(c):
+                return c
+        return ""
 
     def on_samples_dir_chosen(self, path):
         self.samples_dir = path
@@ -239,6 +281,7 @@ class MainWindow(QMainWindow):
                                 f"{os.path.basename(path)}\n\n{exc}")
             return False
         self.last_dir = os.path.dirname(path)
+        self._refresh_synth_editor(track_index)
         self.select_track(track_index)
         self.rack.update()
         self.piano_roll.update()
@@ -257,6 +300,7 @@ class MainWindow(QMainWindow):
             try:
                 self.engine.set_sample(idx, path)
                 loaded_any = True
+                self._refresh_synth_editor(idx)
             except Exception as exc:
                 warnings.append(f"{os.path.basename(path)}: {exc}")
             idx += 1
@@ -465,6 +509,7 @@ class MainWindow(QMainWindow):
     def on_bpm_changed(self, value):
         self.engine.bpm = int(value)
         self._resync_timer.start()                    # debounced: stretching can take a moment
+        self._warm_timer.start()
         self.playlist.update()
 
     def _resync_clips(self):
@@ -504,6 +549,44 @@ class MainWindow(QMainWindow):
         self.rack.update()
         self.playlist.update()
         self.piano_roll.update()
+
+    def on_remove_track(self, i):
+        eng = self.engine
+        if not (0 <= i < len(eng.tracks)) or len(eng.tracks) <= 1:
+            return
+        tr = eng.tracks[i]
+        if QMessageBox.question(
+                self, "Remove track",
+                f'Remove "{tr.name}" and all its notes in every pattern?\n'
+                "This can't be undone.") != QMessageBox.Yes:
+            return
+
+        entry = self._synth_editors.pop(id(tr), None)      # close its S-Synth window
+        if entry is not None:
+            entry[1].close()
+
+        if not eng.remove_track(i):
+            return
+
+        if i < self.selected:                              # keep the same track selected
+            sel = self.selected - 1
+        else:
+            sel = min(self.selected, len(eng.tracks) - 1)
+
+        self.piano_roll._sel = set()                       # selection belonged to the old rows
+        self.mixer.view._hold.clear()                      # meter levels are keyed by index
+        self.rack.tracks_changed()
+        self.select_track(sel)
+        self.rack.update()
+        self.playlist.update()
+        self.piano_roll.update()
+
+    def _refresh_synth_editor(self, track_index):
+        if not (0 <= track_index < len(self.engine.tracks)):
+            return
+        entry = self._synth_editors.get(id(self.engine.tracks[track_index]))
+        if entry is not None:
+            entry[1]._sync()                               # updates the "S-Synth on" button
 
     # ---------- note helpers ----------
     def _add_note_to_step(self, track_index, step, semitone, vel=1.0):
@@ -603,7 +686,9 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         a_export = menu.addAction("Export WAV…")
         a_add = menu.addAction("Add track")
+        a_remove = menu.addAction("Remove selected track")
         a_mixer = menu.addAction("Mixer  (F9)")
+        a_synth = menu.addAction("S-Synth (selected track)…")
 
         sender = self.sender()
         if sender is self.transport.ctrl_btn:
@@ -630,23 +715,73 @@ class MainWindow(QMainWindow):
             self.on_export_wav()
         elif chosen == a_add:
             self.on_add_track()
+        elif chosen == a_remove:
+            self.on_remove_track(self.selected)
         elif chosen == a_mixer:
             self.toggle_mixer()
+        elif chosen == a_synth:
+            self.open_synth()
+
+    # ---------- projects (.ssp = S-Studio project) ----------
+    PROJECT_EXT = ".ssp"
+
+    def _project_dir(self):
+        if self.project_path:
+            return os.path.dirname(self.project_path)
+        d = self.settings.value("lastProjectDir", "", str)
+        return d if d and os.path.isdir(d) else os.path.expanduser("~")
+
+    def _set_project(self, path):
+        self.project_path = path
+        if path:
+            self.settings.setValue("lastProjectDir", os.path.dirname(path))
+            name = os.path.splitext(os.path.basename(path))[0]
+            self.setWindowTitle(f"{name} - S-Studio")
+        else:
+            self.setWindowTitle("S-Studio")
 
     def on_save(self):
+        start = (os.path.splitext(os.path.basename(self.project_path))[0]
+                 if self.project_path else "project") + self.PROJECT_EXT
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save project", "project.json", "JSON (*.json)")
-        if path:
-            with open(path, "w", encoding="utf-8") as f:
+            self, "Save project", os.path.join(self._project_dir(), start),
+            "S-Studio project (*.ssp)")
+        if not path:
+            return
+        if not path.lower().endswith(self.PROJECT_EXT):
+            path += self.PROJECT_EXT
+        tmp = path + ".tmp"
+        try:
+            # write to a temp file first, so a crash or full disk can't wreck an existing project
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self.engine.to_dict(), f, indent=2)
+            os.replace(tmp, path)
+        except Exception as exc:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            QMessageBox.warning(self, "Save failed", str(exc))
+            return
+        self._set_project(path)
 
     def on_open(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load project", "", "JSON (*.json)")
+            self, "Load project", self._project_dir(),
+            "S-Studio projects (*.ssp *.json);;S-Studio project (*.ssp);;"
+            "Old projects (*.json);;All files (*)")
         if not path:
             return
-        with open(path, "r", encoding="utf-8") as f:
-            warnings = self.engine.from_dict(json.load(f))
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            warnings = self.engine.from_dict(data)
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not open project", f"{path}\n\n{exc}")
+            return
+        # an old .json project becomes a .ssp the next time you save: Save opens with its name
+        self._set_project(path if path.lower().endswith(self.PROJECT_EXT) else
+                          os.path.splitext(path)[0] + self.PROJECT_EXT)
         self.sync_from_engine()
         if warnings:
             QMessageBox.warning(self, "Some samples were missing", "\n\n".join(warnings))
@@ -673,7 +808,40 @@ class MainWindow(QMainWindow):
             self, "Exported", f"Saved {bars} bar(s) ({dur:.1f}s) to:\n{path}")
 
     # ---------- sync / polling ----------
+    # ---------- S-Synth ----------
+    def open_synth(self, index=None):
+        """Open the S-Synth editor of a track (the selected one by default)."""
+        eng = self.engine
+        if index is None:
+            index = self.selected
+        if not (0 <= index < len(eng.tracks)):
+            return
+        for key in [k for k, (t, _e) in self._synth_editors.items() if t not in eng.tracks]:
+            self._synth_editors.pop(key)[1].close()           # that track was replaced / removed
+        tr = eng.tracks[index]
+        entry = self._synth_editors.get(id(tr))
+        if entry is None:
+            ed = SynthEditor(eng, tr, play_note=lambda semis, t=tr: self._play_synth_note(t, semis),
+                             title=tr.name, parent=self)
+            self._synth_editors[id(tr)] = (tr, ed)
+        else:
+            ed = entry[1]
+            ed.set_title(tr.name)
+        ed.show()
+        ed.raise_()
+        ed.activateWindow()
+
+    def _play_synth_note(self, tr, semis):
+        if tr in self.engine.tracks:
+            self.engine.preview_pitched(self.engine.tracks.index(tr), semis)
+
+    def _close_synth_editors(self):
+        for _t, ed in self._synth_editors.values():
+            ed.close()
+        self._synth_editors = {}
+
     def sync_from_engine(self):
+        self._close_synth_editors()                       # a loaded project has new tracks
         self.transport.bpm_box.blockSignals(True)
         self.transport.bpm_box.setValue(int(self.engine.bpm))
         self.transport.bpm_box.blockSignals(False)
@@ -702,6 +870,7 @@ class MainWindow(QMainWindow):
         self.piano_roll.set_recording(self.transport.rec_btn.isChecked())
 
     def closeEvent(self, event):
+        self._close_synth_editors()
         self.mixer.close()
         self.engine.shutdown()
         super().closeEvent(event)
