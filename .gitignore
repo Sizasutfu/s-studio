@@ -1,0 +1,54 @@
+# ---------- Python / virtual environment ----------
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.python-version
+
+# ---------- IDE / editors ----------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ---------- OS junk ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- S-Studio user data ----------
+# Saved projects / patterns (created by Save Project / Save Pattern)
+project.json
+pattern.json
+projects/
+*.pattern.json
+
+# ---------- S-Studio user data ----------
+# Any saved project / pattern (the Save dialog accepts any filename)
+*.json
+
+# Exported audio (WAV bounces)
+beat.wav
+exports/
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.aiff
+*.aif
+
+# Sample library — uncomment if you don't want to commit your samples
+# samples/*
+# !samples/.gitkeep
+
+# ---------- app runtime / caches ----------
+*.log
+.cache/
